@@ -174,7 +174,12 @@ function AppShell() {
         <Routes>
           <Route
             path="/"
-            element={new URLSearchParams(location.search).get("oauth") === "google" ? <RegisterPage /> : <RoleAwareHomePage />}
+            element={
+              new URLSearchParams(location.search).get("oauth") === "google" ||
+              new URLSearchParams(location.hash.slice(1)).has("access_token")
+                ? <RegisterPage />
+                : <RoleAwareHomePage />
+            }
           />
           <Route path="/book" element={<BookingPage />} />
           <Route path="/menu" element={<MenuPage />} />
