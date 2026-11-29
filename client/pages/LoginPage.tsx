@@ -4,12 +4,12 @@ import { Mail, Lock, Eye, EyeOff, Crown } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { supabase } from "../lib/supabase";
+import { getSafeReturnPath } from "../lib/authRedirect";
 
 const LoginPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const requestedReturnTo = searchParams.get("returnTo");
-  const returnTo = requestedReturnTo?.startsWith("/") && !requestedReturnTo.startsWith("//") ? requestedReturnTo : "/profile";
+  const returnTo = getSafeReturnPath(searchParams.get("returnTo"), window.location.origin);
   const registerPath = returnTo === "/profile" ? "/register" : `/register?returnTo=${encodeURIComponent(returnTo)}`;
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
