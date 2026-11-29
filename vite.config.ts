@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
   server: {
     host: "::",
     port: 8080,
+    allowedHosts: ["sb-3xnkwf1i2pbg.vercel.run"],
   },
   build: {
     outDir: "dist/spa",
