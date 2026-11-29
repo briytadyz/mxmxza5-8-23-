@@ -236,9 +236,11 @@ const RegisterPage: React.FC = () => {
   }, [navigate, returnTo]);
 
   useEffect(() => {
-    if (searchParams.get("oauth") !== "google" || googleCallbackHandled.current) return;
+    const hasGoogleCallback = searchParams.get("oauth") === "google";
+    const hasImplicitSession = new URLSearchParams(window.location.hash.slice(1)).has("access_token");
+    if ((!hasGoogleCallback && !hasImplicitSession) || googleCallbackHandled.current) return;
     googleCallbackHandled.current = true;
-    setStep("info");
+    if (hasGoogleCallback) setStep("info");
 
     const oauthNonce = searchParams.get("oauthNonce") || "";
     const popupFlow = searchParams.get("oauthPopup") === "1";
@@ -263,6 +265,34 @@ const RegisterPage: React.FC = () => {
 
     if (!draft || !draft.startedAt) {
       if (oauthNonce) localStorage.removeItem(`${googleSignupDraftKey}:${oauthNonce}`);
+      if (hasImplicitSession && !hasGoogleCallback) {
+        void supabase.auth.getSession().then(({ data }) => {
+          const session = data.session;
+          if (!session) {
+            setSignupError("Google sign-in could not be completed. Please try again.");
+            return;
+          }
+
+          const metadata = session.user.user_metadata;
+          const fullName = typeof metadata.full_name === "string"
+            ? metadata.full_name
+            : typeof metadata.name === "string" ? metadata.name : "";
+          const nameParts = fullName.trim().split(/\s+/);
+          setFormData((prev) => ({
+            ...prev,
+            firstName: typeof metadata.given_name === "string" ? metadata.given_name : nameParts[0] || "",
+            lastName: typeof metadata.family_name === "string" ? metadata.family_name : nameParts.slice(1).join(" "),
+            email: session.user.email || "",
+          }));
+          setIsGoogleSignup(true);
+          setStep("role");
+          setSignupError("Choose your account type to finish setting up your Google account.");
+          cleanCallbackUrl();
+        }).catch(() => {
+          setSignupError("Google sign-in could not be completed. Please try again.");
+        });
+        return;
+      }
       setSignupError("Your Google registration could not be resumed. Please select your account type and try again.");
       cleanCallbackUrl();
       return;
