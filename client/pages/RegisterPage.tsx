@@ -26,6 +26,8 @@ import { Badge } from "../components/ui/badge";
 import { supabase } from "../lib/supabase";
 import { taxEntityTypes } from "../lib/booksTaxSummary";
 import { BOOKS_SUPPORTED_CURRENCIES } from "../lib/booksCurrency";
+import { getSafeReturnPath } from "../lib/authRedirect";
+import type { User as SupabaseUser } from "@supabase/supabase-js";
 
 type RegistrationRole = "guest" | "manager" | "worker";
 
@@ -80,11 +82,32 @@ const loadGoogleSignupDraft = (nonce: string): GoogleSignupDraft | null => {
   }
 };
 
+const removeGoogleSignupDraft = (nonce: string) => {
+  try {
+    localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
+  } catch {
+    return;
+  }
+};
+
+const getGoogleIdentityFields = (user: SupabaseUser) => {
+  const metadata = user.user_metadata || {};
+  const fullName = typeof metadata.full_name === "string"
+    ? metadata.full_name
+    : typeof metadata.name === "string" ? metadata.name : "";
+  const nameParts = fullName.trim().split(/\s+/);
+
+  return {
+    firstName: typeof metadata.given_name === "string" ? metadata.given_name : nameParts[0] || "",
+    lastName: typeof metadata.family_name === "string" ? metadata.family_name : nameParts.slice(1).join(" "),
+    email: user.email || "",
+  };
+};
+
 const RegisterPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const requestedReturnTo = searchParams.get("returnTo");
-  const returnTo = requestedReturnTo?.startsWith("/") && !requestedReturnTo.startsWith("//") ? requestedReturnTo : "/profile";
+  const returnTo = getSafeReturnPath(searchParams.get("returnTo"), window.location.origin);
   const [step, setStep] = useState<
     "role" | "info" | "preferences" | "verification" | "complete"
   >(() => new URLSearchParams(window.location.search).get("oauth") === "google" ? "info" : "role");
@@ -139,79 +162,81 @@ const RegisterPage: React.FC = () => {
   const [signupError, setSignupError] = useState<string | null>(null);
   const [isGoogleSignup, setIsGoogleSignup] = useState(false);
   const googleCallbackHandled = useRef(false);
-  const pendingGoogleNonce = useRef<string | null>(null);
-  const googleAuthWindow = useRef<Window | null>(null);
-  const googleAuthOrigin = useRef<string | null>(null);
-  const googlePopupMonitor = useRef<number | null>(null);
-  const isEmbeddedBuilderPreview =
-    window.top !== window.self && window.location.hostname.endsWith(".builderio.dev");
 
   useEffect(() => {
-    const handleGooglePopupMessage = async (event: MessageEvent) => {
-      if (event.source !== googleAuthWindow.current || event.origin !== googleAuthOrigin.current) return;
+    const hasGoogleCallback = searchParams.get("oauth") === "google";
+    const authFragment = new URLSearchParams(window.location.hash.slice(1));
+    const hasImplicitSession = authFragment.has("access_token");
+    const oauthError = searchParams.get("error_description") || searchParams.get("error") ||
+      authFragment.get("error_description") || authFragment.get("error");
+    if ((!hasGoogleCallback && !hasImplicitSession && !oauthError) || googleCallbackHandled.current) return;
+    googleCallbackHandled.current = true;
+    if (hasGoogleCallback) setStep("info");
 
-      if (!event.data || typeof event.data !== "object") return;
-      const message = event.data as {
-        type?: string;
-        nonce?: string;
-        error?: string;
-        accessToken?: string;
-        refreshToken?: string;
-        createdAt?: string;
-      };
-      if (message.nonce !== pendingGoogleNonce.current) return;
-      if (message.type === "google-registration-ready") {
-        (event.source as Window).postMessage(
-          { type: "google-registration-ready-ack", nonce: message.nonce },
-          event.origin,
-        );
-        return;
-      }
-      if (message.type !== "google-registration" || event.origin !== googleAuthOrigin.current) return;
+    const oauthNonce = searchParams.get("oauthNonce") || "";
+    const draft = oauthNonce ? loadGoogleSignupDraft(oauthNonce) : null;
+    const clearDraft = () => {
+      if (oauthNonce) removeGoogleSignupDraft(oauthNonce);
+    };
+    const cleanCallbackUrl = () => {
+      const callbackParams = new URLSearchParams(searchParams);
+      ["oauth", "oauthNonce", "code", "state", "error", "error_description", "error_code", "error_uri"].forEach((key) =>
+        callbackParams.delete(key),
+      );
+      navigate(`/register${callbackParams.size ? `?${callbackParams}` : ""}`, { replace: true });
+    };
 
-      const nonce = pendingGoogleNonce.current;
-      if (googlePopupMonitor.current !== null) window.clearInterval(googlePopupMonitor.current);
-      googlePopupMonitor.current = null;
-      pendingGoogleNonce.current = null;
-      googleAuthWindow.current = null;
-      googleAuthOrigin.current = null;
-      setIsLoading(false);
-
-      if (message.error) {
-        localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
-        setSignupError(message.error);
+    const finishGoogleSignup = async () => {
+      if (oauthError) {
+        clearDraft();
+        setSignupError(oauthError);
+        cleanCallbackUrl();
         return;
       }
 
-      const draft = loadGoogleSignupDraft(nonce);
-      if (!draft || !draft.startedAt || !message.accessToken || !message.refreshToken) {
-        localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
-        setSignupError("Your Google registration could not be resumed. Please try again.");
-        return;
-      }
-
-      const { data, error } = await supabase.auth.setSession({
-        access_token: message.accessToken,
-        refresh_token: message.refreshToken,
-      });
-      if (error || !data.session) {
-        localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
+      const { data, error } = await supabase.auth.getSession();
+      const session = data.session;
+      if (error || !session) {
+        clearDraft();
         setSignupError(error?.message || "Google sign-in did not complete. Please try again.");
+        cleanCallbackUrl();
         return;
       }
 
-      localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
-      const createdAt = Date.parse(message.createdAt || "");
-      if (!Number.isFinite(createdAt) || createdAt < draft.startedAt) {
+      const linkedProviders = session.user.app_metadata?.providers;
+      const isGoogleIdentity = session.user.app_metadata?.provider === "google" ||
+        (Array.isArray(linkedProviders) && linkedProviders.includes("google")) ||
+        session.user.identities?.some((identity) => identity.provider === "google");
+      if (!isGoogleIdentity) {
+        clearDraft();
+        setSignupError("Google sign-in could not be verified. Please try again.");
+        cleanCallbackUrl();
+        return;
+      }
+
+      if (!draft || !draft.startedAt) {
+        if (hasImplicitSession && !hasGoogleCallback) {
+          setFormData((prev) => ({ ...prev, ...getGoogleIdentityFields(session.user) }));
+          setIsGoogleSignup(true);
+          setStep("role");
+          setSignupError(null);
+          cleanCallbackUrl();
+          return;
+        }
+
+        clearDraft();
+        setSignupError("Your Google registration could not be resumed. Please select your account type and try again.");
+        cleanCallbackUrl();
+        return;
+      }
+
+      clearDraft();
+      const createdAt = Date.parse(session.user.created_at);
+      const existingAccount = !Number.isFinite(createdAt) || createdAt < draft.startedAt;
+      if (existingAccount) {
         navigate(returnTo, { replace: true });
         return;
       }
-
-      const metadata = data.session.user.user_metadata;
-      const fullName = typeof metadata.full_name === "string"
-        ? metadata.full_name
-        : typeof metadata.name === "string" ? metadata.name : "";
-      const nameParts = fullName.trim().split(/\s+/);
 
       setFormData((prev) => ({
         ...prev,
@@ -220,207 +245,18 @@ const RegisterPage: React.FC = () => {
         serviceCategory: draft.serviceCategory,
         booksBaseCurrency: draft.booksBaseCurrency,
         menuAccessRole: draft.menuAccessRole,
-        firstName: typeof metadata.given_name === "string" ? metadata.given_name : nameParts[0] || "",
-        lastName: typeof metadata.family_name === "string" ? metadata.family_name : nameParts.slice(1).join(" "),
-        email: data.session.user.email || "",
-      }));
-      setStep("info");
-      setIsGoogleSignup(true);
-    };
-
-    window.addEventListener("message", handleGooglePopupMessage);
-    return () => {
-      window.removeEventListener("message", handleGooglePopupMessage);
-      if (googlePopupMonitor.current !== null) window.clearInterval(googlePopupMonitor.current);
-    };
-  }, [navigate, returnTo]);
-
-  useEffect(() => {
-    const hasGoogleCallback = searchParams.get("oauth") === "google";
-    const hasImplicitSession = new URLSearchParams(window.location.hash.slice(1)).has("access_token");
-    if ((!hasGoogleCallback && !hasImplicitSession) || googleCallbackHandled.current) return;
-    googleCallbackHandled.current = true;
-    if (hasGoogleCallback) setStep("info");
-
-    const oauthNonce = searchParams.get("oauthNonce") || "";
-    const popupFlow = searchParams.get("oauthPopup") === "1";
-    const draft = oauthNonce
-      ? loadGoogleSignupDraft(oauthNonce) || (popupFlow ? parseGoogleSignupDraft(searchParams.get("oauthDraft"), oauthNonce) : null)
-      : null;
-    const returnFromGoogle = () => navigate(returnTo, { replace: true });
-    const callbackOpenerOrigin = searchParams.get("oauthOpenerOrigin") || "";
-    const expectedOpenerOrigin = window.location.hostname.endsWith(".projects.builder.my")
-      ? `${window.location.protocol}//${window.location.hostname.replace(/\.projects\.builder\.my$/, ".builderio.dev")}`
-      : "";
-    const hasValidPopupOpener = popupFlow && Boolean(oauthNonce) && callbackOpenerOrigin === expectedOpenerOrigin;
-    const cleanCallbackUrl = () => {
-      const callbackParams = new URLSearchParams(searchParams);
-      ["oauth", "oauthNonce", "oauthPopup", "oauthOpenerOrigin", "oauthStart", "oauthDraft", "code", "state", "error", "error_description", "error_code"].forEach((key) =>
-        callbackParams.delete(key),
-      );
-      const cleanUrl = `/${callbackParams.size ? `?${callbackParams}` : ""}`;
-      if (popupFlow) window.history.replaceState(null, "", cleanUrl);
-      else navigate(`/register${callbackParams.size ? `?${callbackParams}` : ""}`, { replace: true });
-    };
-
-    if (!draft || !draft.startedAt) {
-      if (oauthNonce) localStorage.removeItem(`${googleSignupDraftKey}:${oauthNonce}`);
-      if (hasImplicitSession && !hasGoogleCallback) {
-        void supabase.auth.getSession().then(({ data }) => {
-          const session = data.session;
-          if (!session) {
-            setSignupError("Google sign-in could not be completed. Please try again.");
-            return;
-          }
-
-          const metadata = session.user.user_metadata;
-          const fullName = typeof metadata.full_name === "string"
-            ? metadata.full_name
-            : typeof metadata.name === "string" ? metadata.name : "";
-          const nameParts = fullName.trim().split(/\s+/);
-          setFormData((prev) => ({
-            ...prev,
-            firstName: typeof metadata.given_name === "string" ? metadata.given_name : nameParts[0] || "",
-            lastName: typeof metadata.family_name === "string" ? metadata.family_name : nameParts.slice(1).join(" "),
-            email: session.user.email || "",
-          }));
-          setIsGoogleSignup(true);
-          setStep("role");
-          setSignupError("Choose your account type to finish setting up your Google account.");
-          cleanCallbackUrl();
-        }).catch(() => {
-          setSignupError("Google sign-in could not be completed. Please try again.");
-        });
-        return;
-      }
-      setSignupError("Your Google registration could not be resumed. Please select your account type and try again.");
-      cleanCallbackUrl();
-      return;
-    }
-
-    setFormData((prev) => ({
-      ...prev,
-      role: draft.role,
-      serviceType: draft.serviceType,
-      serviceCategory: draft.serviceCategory,
-      booksBaseCurrency: draft.booksBaseCurrency,
-      menuAccessRole: draft.menuAccessRole,
-    }));
-
-    const finishGoogleSignup = async () => {
-      const postToOpener = (message: Record<string, unknown>) => new Promise<boolean>((resolve) => {
-        if (!popupFlow || !hasValidPopupOpener) {
-          resolve(false);
-          return;
-        }
-        if (!window.opener || window.opener === window) {
-          resolve(false);
-          return;
-        }
-
-        const handleReadyAck = (event: MessageEvent) => {
-          if (event.source !== window.opener || event.origin !== expectedOpenerOrigin) return;
-          if (!event.data || typeof event.data !== "object") return;
-          const reply = event.data as { type?: string; nonce?: string };
-          if (reply.type !== "google-registration-ready-ack" || reply.nonce !== oauthNonce) return;
-
-          window.removeEventListener("message", handleReadyAck);
-          window.clearTimeout(timeout);
-          window.opener.postMessage(
-            { type: "google-registration", nonce: oauthNonce, ...message },
-            event.origin,
-          );
-          window.close();
-          resolve(true);
-        };
-        const timeout = window.setTimeout(() => {
-          window.removeEventListener("message", handleReadyAck);
-          resolve(false);
-        }, 5000);
-
-        window.addEventListener("message", handleReadyAck);
-        window.opener.postMessage(
-          { type: "google-registration-ready", nonce: oauthNonce },
-          expectedOpenerOrigin,
-        );
-      });
-      if (searchParams.get("oauthStart") === "1") {
-        const callbackUrl = new URL(window.location.href);
-        callbackUrl.searchParams.delete("oauthStart");
-        callbackUrl.hash = "";
-        const { data, error } = await supabase.auth.signInWithOAuth({
-          provider: "google",
-          options: { redirectTo: callbackUrl.toString(), skipBrowserRedirect: true },
-        });
-        if (error || !data.url) {
-          const message = error?.message || "Google sign-in could not be started.";
-          if (await postToOpener({ error: message })) return;
-          setSignupError(message);
-          cleanCallbackUrl();
-          return;
-        }
-        window.location.assign(data.url);
-        return;
-      }
-
-      const oauthError = searchParams.get("error_description") || searchParams.get("error");
-      if (oauthError) {
-        if (await postToOpener({ error: oauthError })) return;
-        localStorage.removeItem(`${googleSignupDraftKey}:${oauthNonce}`);
-        setSignupError(oauthError);
-        cleanCallbackUrl();
-        return;
-      }
-
-      const { data, error } = await supabase.auth.getSession();
-      if (error || !data.session) {
-        const message = error?.message || "Google sign-in did not complete. Please try again.";
-        if (await postToOpener({ error: message })) return;
-        localStorage.removeItem(`${googleSignupDraftKey}:${oauthNonce}`);
-        setSignupError(message);
-        cleanCallbackUrl();
-        return;
-      }
-
-      if (popupFlow && hasValidPopupOpener) {
-        const posted = await postToOpener({
-          accessToken: data.session.access_token,
-          refreshToken: data.session.refresh_token,
-          createdAt: data.session.user.created_at,
-        });
-        if (posted) return;
-      }
-
-      localStorage.removeItem(`${googleSignupDraftKey}:${oauthNonce}`);
-      const createdAt = Date.parse(data.session.user.created_at);
-      const existingAccount = !Number.isFinite(createdAt) || createdAt < draft.startedAt;
-      if (existingAccount) {
-        returnFromGoogle();
-        return;
-      }
-
-      const metadata = data.session.user.user_metadata;
-      const fullName = typeof metadata.full_name === "string"
-        ? metadata.full_name
-        : typeof metadata.name === "string" ? metadata.name : "";
-      const nameParts = fullName.trim().split(/\s+/);
-
-      setFormData((prev) => ({
-        ...prev,
-        firstName: typeof metadata.given_name === "string"
-          ? metadata.given_name
-          : nameParts[0] || "",
-        lastName: typeof metadata.family_name === "string"
-          ? metadata.family_name
-          : nameParts.slice(1).join(" "),
-        email: data.session.user.email || "",
+        ...getGoogleIdentityFields(session.user),
       }));
       setIsGoogleSignup(true);
       cleanCallbackUrl();
     };
 
-    void finishGoogleSignup();
-  }, [navigate, requestedReturnTo, returnTo, searchParams]);
+    void finishGoogleSignup().catch((error) => {
+      clearDraft();
+      setSignupError(error instanceof Error ? error.message : "Google sign-in could not be completed.");
+      cleanCallbackUrl();
+    });
+  }, [navigate, returnTo, searchParams]);
 
   const interestOptions = [
     "Fine Dining",
@@ -491,16 +327,7 @@ const RegisterPage: React.FC = () => {
     setIsLoading(true);
     setSignupError(null);
 
-    const authWindow = isEmbeddedBuilderPreview ? window.open("about:blank", "_blank") : null;
-    if (isEmbeddedBuilderPreview && !authWindow) {
-      setSignupError("Allow pop-ups for this preview to continue with Google.");
-      setIsLoading(false);
-      return;
-    }
-
     const nonce = crypto.randomUUID();
-    pendingGoogleNonce.current = isEmbeddedBuilderPreview ? nonce : null;
-    googleAuthWindow.current = authWindow;
     const draft: GoogleSignupDraft = {
       role: formData.role,
       serviceType: formData.serviceType,
@@ -513,58 +340,21 @@ const RegisterPage: React.FC = () => {
 
     try {
       localStorage.setItem(`${googleSignupDraftKey}:${nonce}`, JSON.stringify(draft));
-      const callbackOrigin = isEmbeddedBuilderPreview
-        ? `${window.location.protocol}//${window.location.hostname.replace(/\.builderio\.dev$/, ".projects.builder.my")}`
-        : window.location.origin;
-      const redirectUrl = new URL(isEmbeddedBuilderPreview ? "/" : "/register", callbackOrigin);
-      redirectUrl.hash = "";
+      const redirectUrl = new URL("/register", window.location.origin);
       redirectUrl.searchParams.set("oauth", "google");
       redirectUrl.searchParams.set("oauthNonce", nonce);
-      if (isEmbeddedBuilderPreview) {
-        redirectUrl.searchParams.set("oauthDraft", JSON.stringify(draft));
-        googleAuthOrigin.current = redirectUrl.origin;
-        redirectUrl.searchParams.set("oauthPopup", "1");
-        redirectUrl.searchParams.set("oauthOpenerOrigin", window.location.origin);
-      }
       redirectUrl.searchParams.set("returnTo", returnTo);
       if (formData.referralCode.trim()) {
         redirectUrl.searchParams.set("ref", formData.referralCode.trim());
-      } else {
-        redirectUrl.searchParams.delete("ref");
       }
 
-      if (authWindow) {
-        redirectUrl.searchParams.set("oauthStart", "1");
-        authWindow.location.assign(redirectUrl.toString());
-        googlePopupMonitor.current = window.setInterval(() => {
-          if (!authWindow.closed) return;
-          if (googlePopupMonitor.current !== null) window.clearInterval(googlePopupMonitor.current);
-          googlePopupMonitor.current = null;
-          pendingGoogleNonce.current = null;
-          googleAuthWindow.current = null;
-          googleAuthOrigin.current = null;
-          localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
-          setSignupError("Google sign-in was closed before it finished. Please try again.");
-          setIsLoading(false);
-        }, 500);
-      } else {
-        const { data, error } = await supabase.auth.signInWithOAuth({
-          provider: "google",
-          options: { redirectTo: redirectUrl.toString(), skipBrowserRedirect: true },
-        });
-        if (error) throw error;
-        if (!data.url) throw new Error("Google sign-in could not be started.");
-        window.location.assign(data.url);
-      }
-
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: redirectUrl.toString() },
+      });
+      if (error) throw error;
     } catch (error) {
-      localStorage.removeItem(`${googleSignupDraftKey}:${nonce}`);
-      if (googlePopupMonitor.current !== null) window.clearInterval(googlePopupMonitor.current);
-      googlePopupMonitor.current = null;
-      if (authWindow && !authWindow.closed) authWindow.close();
-      googleAuthWindow.current = null;
-      googleAuthOrigin.current = null;
-      pendingGoogleNonce.current = null;
+      removeGoogleSignupDraft(nonce);
       setSignupError(error instanceof Error ? error.message : "Unable to continue with Google.");
       setIsLoading(false);
     }
@@ -931,11 +721,6 @@ const RegisterPage: React.FC = () => {
             </svg>
             {isLoading ? "Opening Google..." : "Continue with Google"}
           </Button>
-          {isEmbeddedBuilderPreview && (
-            <p className="text-center text-sm text-muted-foreground">
-              Google sign-in will open in a new tab and return here when you finish.
-            </p>
-          )}
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span className="h-px flex-1 bg-border" />
             <span>or continue with email</span>

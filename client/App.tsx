@@ -165,6 +165,8 @@ function RouteAwareFooter() {
 
 function AppShell() {
   const location = useLocation();
+  const authFragment = new URLSearchParams(location.hash.slice(1));
+  const hasSupabaseAuthCallback = ["access_token", "error", "error_description"].some((key) => authFragment.has(key));
   const isViewportAuthPage = ["/login", "/forgot-password"].includes(location.pathname);
 
   return (
@@ -176,7 +178,7 @@ function AppShell() {
             path="/"
             element={
               new URLSearchParams(location.search).get("oauth") === "google" ||
-              new URLSearchParams(location.hash.slice(1)).has("access_token")
+              hasSupabaseAuthCallback
                 ? <RegisterPage />
                 : <RoleAwareHomePage />
             }
